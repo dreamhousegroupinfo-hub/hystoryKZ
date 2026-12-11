@@ -1,0 +1,86 @@
+name: Render block
+
+run-name: Render block ${{ inputs.block_index }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      block_index:
+        description: Block number
+        required: true
+        type: string
+      out:
+        description: Output file name, for example block_1.mp4
+        required: true
+        type: string
+      topic_title:
+        description: Topic title
+        required: false
+        type: string
+      payload:
+        description: JSON with files, script and script_name
+        required: true
+        type: string
+
+concurrency:
+  group: render
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PAYLOAD: ${{ inputs.payload }}
+      OUT: ${{ inputs.out }}
+    steps:
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-liberation jq
+
+      - name: Download assets from Google Drive
+        run: |
+          mkdir -p work
+          cd work
+          echo "$PAYLOAD" | jq -r '.files[] | [.name, .url] | @tsv' > ../files.tsv
+          echo "Files to download: $(wc -l < ../files.tsv)"
+          while IFS=$'\t' read -r name url; do
+            echo "Downloading $name"
+            curl -L -f -sS --retry 5 --retry-delay 5 --retry-all-errors -o "$name" "$url"
+          done < ../files.tsv
+          ls -la
+
+      - name: Prepare script
+        working-directory: work
+        run: |
+          SCRIPT=$(echo "$PAYLOAD" | jq -r '.script // empty')
+          SCRIPT_NAME=$(echo "$PAYLOAD" | jq -r '.script_name // empty')
+          if [ -n "$SCRIPT" ]; then
+            printf '%s\n' "$SCRIPT" > render.sh
+          elif [ -n "$SCRIPT_NAME" ] && [ -f "$SCRIPT_NAME" ]; then
+            cp "$SCRIPT_NAME" render.sh
+          else
+            echo "No script in payload and no script file downloaded" >&2
+            exit 1
+          fi
+          chmod +x render.sh
+
+      - name: Render video
+        working-directory: work
+        run: bash render.sh
+
+      - name: Check result
+        working-directory: work
+        run: |
+          test -s "$OUT" || { echo "Output file $OUT was not created" >&2; exit 1; }
+          ls -lh "$OUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.out }}
+          path: work/${{ inputs.out }}
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
